@@ -1,0 +1,123 @@
+# Reusable CI for one .NET service: build, test, Docker image, Trivy scan.
+#
+# Called from an app repo, for example:
+#   uses: PrasadBiswal/orbitcart-platform-pipelines/.github/workflows/dotnet-service-ci.yml@v1
+#   with:
+#     service-name: cart-api
+#
+# Expected app repo layout:
+#   global.json                       .NET SDK version
+#   Dockerfile                        shared, takes --build-arg SERVICE=<name>
+#   src/services/<name>/<name>.csproj
+#   tests/<name>.Tests/               optional
+name: dotnet-service-ci
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: Service folder name under src/services, e.g. cart-api
+        required: true
+        type: string
+      trivy-severity:
+        description: Vulnerability severities that fail the build
+        required: false
+        type: string
+        default: CRITICAL
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SERVICE: ${{ inputs.service-name }}
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the service exists
+        run: |
+          if [ ! -f "src/services/$SERVICE/$SERVICE.csproj" ]; then
+            echo "::error::src/services/$SERVICE/$SERVICE.csproj not found"
+            exit 1
+          fi
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore and audit packages
+        run: dotnet restore "src/services/$SERVICE/$SERVICE.csproj"
+
+      - name: Build
+        run: dotnet build "src/services/$SERVICE/$SERVICE.csproj" -c Release --no-restore
+
+      - name: Test
+        run: |
+          if [ -d "tests/$SERVICE.Tests" ]; then
+            dotnet test --project "tests/$SERVICE.Tests" -c Release
+          else
+            echo "::warning::No tests found in tests/$SERVICE.Tests"
+          fi
+
+
+
+  image:
+    name: Docker image and scan
+    needs: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      SERVICE: ${{ inputs.service-name }}
+      IMAGE: orbitcart/${{ inputs.service-name }}:ci
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build --build-arg SERVICE="$SERVICE" -t "$IMAGE" .
+
+      - name: Scan image (report)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "0"
+
+      - name: Upload scan report to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-${{ inputs.service-name }}
+
+      - name: Scan image (fail on serious issues)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          severity: ${{ inputs.trivy-severity }}
+          ignore-unfixed: true
+          exit-code: "1"
